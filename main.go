@@ -3,13 +3,17 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"github.com/spf13/viper"
 	"io"
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"text/template"
 	"time"
 )
 
@@ -26,11 +31,34 @@ var deployRecordsFile = "deploy_records.json"
 var appConfigFile = "app_config.json" // 应用配置文件，用于存储端口信息
 var workingDir string                 // 全局变量存储当前工作目录
 var uploadMutex sync.Mutex
+var configMutex sync.RWMutex
 
 // Config 结构体用于映射配置文件
 type Config struct {
-	Port     string `json:"port"`
-	JavaFile string `json:"javafile"`
+	Port     string         `json:"port"`
+	JavaFile string         `json:"javafile,omitempty"`
+	DingTalk DingTalkConfig `json:"dingtalk"`
+}
+
+type DingTalkConfig struct {
+	Enabled             bool                        `json:"enabled"`
+	TimeoutSeconds      int                         `json:"timeout_seconds"`
+	StartupCheckSeconds int                         `json:"startup_check_seconds"`
+	TargetGroups        []string                    `json:"target_groups"`
+	Groups              map[string]DingTalkGroup    `json:"groups"`
+	Templates           map[string]DingTalkTemplate `json:"templates"`
+}
+
+type DingTalkGroup struct {
+	Name    string `json:"name"`
+	Enabled bool   `json:"enabled"`
+	Webhook string `json:"webhook"`
+	Secret  string `json:"secret"`
+}
+
+type DingTalkTemplate struct {
+	Title string `json:"title"`
+	Text  string `json:"text"`
 }
 
 // 全局变量用于存储配置
@@ -59,8 +87,10 @@ type AppConfig struct {
 var deployChannel = make(chan deployTask, 100)
 
 type deployTask struct {
-	AppName  string
-	FileName string
+	AppName         string
+	FileName        string
+	ChangeLog       string
+	NotifyOnSuccess bool
 }
 
 type JVMHeap struct {
@@ -281,7 +311,13 @@ func prometheusHandler(w http.ResponseWriter, r *http.Request) {
 func fetchJVMHeapFromPrometheus(prometheusPort int) (*JVMHeap, error) {
 	// 构建Prometheus指标URL
 	url := fmt.Sprintf("http://127.0.0.1:%d/management/prometheus", prometheusPort)
-	resp, err := http.Get(url)
+
+	// 使用带超时的HTTP客户端，防止端口无响应时阻塞
+	client := &http.Client{
+		Timeout: 3 * time.Second,
+	}
+
+	resp, err := client.Get(url)
 	if err != nil {
 		return nil, fmt.Errorf("HTTP请求失败: %w", err)
 	}
@@ -385,20 +421,112 @@ func parsePrometheusData(data []byte) (*JVMHeap, error) {
 
 // 加载配置文件
 func loadConfig() error {
-	// 设置配置文件的路径和类型
-	viper.SetConfigName("config") // 配置文件名 (不包含扩展名)
-	viper.AddConfigPath(".")      // 配置文件路径
+	data, err := os.ReadFile("config.json")
+	if err != nil {
+		return fmt.Errorf("failed to read config file: %w", err)
+	}
+	if err := json.Unmarshal(data, &config); err != nil {
+		return fmt.Errorf("failed to unmarshal config: %w", err)
+	}
+	return nil
+}
 
-	// 读取配置文件
-	if err := viper.ReadInConfig(); err != nil {
-		return fmt.Errorf("failed to read config file: %v", err)
+func getConfig() Config {
+	configMutex.RLock()
+	defer configMutex.RUnlock()
+	return config
+}
+
+func notificationSettingsHandler(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]bool{"enabled": getConfig().DingTalk.Enabled})
+	case http.MethodPut:
+		var request struct {
+			Enabled *bool `json:"enabled"`
+		}
+		decoder := json.NewDecoder(io.LimitReader(r.Body, 1024))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&request); err != nil || request.Enabled == nil {
+			http.Error(w, "Invalid JSON", http.StatusBadRequest)
+			return
+		}
+		if err := saveNotificationEnabled(*request.Enabled); err != nil {
+			log.Printf("保存钉钉通知开关失败: %v", err)
+			http.Error(w, "Failed to save notification setting", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]bool{"enabled": *request.Enabled})
+	default:
+		w.Header().Set("Allow", http.MethodGet+", "+http.MethodPut)
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func notificationTestHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
 	}
 
-	// 将配置文件内容映射到结构体
-	if err := viper.Unmarshal(&config); err != nil {
-		return fmt.Errorf("failed to unmarshal config: %v", err)
+	serverPort := getConfig().Port
+	testData := dingTalkTemplateData{
+		AppName:    "通知配置测试",
+		Version:    "test",
+		DeployTime: time.Now().Format("2006-01-02 15:04:05"),
+		ChangeLog:  "这是一条由部署系统手动发送的测试通知",
+	}
+	if err := sendDingTalkNotification("notification_test", testData); err != nil {
+		log.Printf("钉钉测试通知发送失败: %v", err)
+		http.Error(w, "发送失败: "+err.Error(), http.StatusBadGateway)
+		return
 	}
 
+	log.Printf("钉钉测试通知发送成功，服务端口: %s", serverPort)
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]bool{"success": true})
+}
+
+func saveNotificationEnabled(enabled bool) error {
+	configMutex.Lock()
+	defer configMutex.Unlock()
+
+	updatedConfig := config
+	updatedConfig.DingTalk.Enabled = enabled
+	data, err := json.MarshalIndent(updatedConfig, "", "  ")
+	if err != nil {
+		return fmt.Errorf("序列化配置失败: %w", err)
+	}
+
+	tmpFile, err := os.CreateTemp(workingDir, "config.json.*.tmp")
+	if err != nil {
+		return fmt.Errorf("创建临时配置文件失败: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	defer os.Remove(tmpPath)
+	if _, err := tmpFile.Write(append(data, '\n')); err != nil {
+		tmpFile.Close()
+		return fmt.Errorf("写入配置失败: %w", err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		tmpFile.Close()
+		return fmt.Errorf("同步配置失败: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("关闭临时配置失败: %w", err)
+	}
+	if err := os.Chmod(tmpPath, 0600); err != nil {
+		return fmt.Errorf("设置配置权限失败: %w", err)
+	}
+	if err := os.Rename(tmpPath, filepath.Join(workingDir, "config.json")); err != nil {
+		return fmt.Errorf("替换配置文件失败: %w", err)
+	}
+
+	config = updatedConfig
+	log.Printf("钉钉部署通知总开关已设置为: %t", enabled)
 	return nil
 }
 
@@ -423,6 +551,9 @@ func main() {
 	}
 
 	fmt.Println("Current working directory set to:", workingDir)
+	if err := ensureCurrentVersionsFile(); err != nil {
+		log.Printf("自动恢复 current_versions.json 失败: %v", err)
+	}
 	http.HandleFunc("/apps", appsHandler)
 	http.HandleFunc("/history", historyHandler)
 	http.HandleFunc("/uploadChunk", uploadChunkHandler)
@@ -433,6 +564,9 @@ func main() {
 	http.HandleFunc("/manageAllApps", manageAllAppsHandler)
 	http.HandleFunc("/jvmStatus", prometheusHandler)
 	http.HandleFunc("/logs", logHandler)
+	http.HandleFunc("/runtimeLogs", runtimeLogHandler)
+	http.HandleFunc("/notification-settings", notificationSettingsHandler)
+	http.HandleFunc("/notification-test", notificationTestHandler)
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
 			// 非首页路径返回 404
@@ -445,8 +579,11 @@ func main() {
 	// 启动处理部署任务的 goroutine
 	go handleDeployTasks()
 
-	fmt.Println("Server is running on port %s...", config.Port)
-	http.ListenAndServe(config.Port, nil)
+	serverPort := getConfig().Port
+	fmt.Printf("Server is running on port %s...\n", serverPort)
+	if err := http.ListenAndServe(serverPort, nil); err != nil {
+		log.Fatal("HTTP server stopped: ", err)
+	}
 }
 
 func uploadChunkHandler(w http.ResponseWriter, r *http.Request) {
@@ -533,8 +670,10 @@ func mergeChunksHandler(w http.ResponseWriter, r *http.Request) {
 
 	// 提交部署任务
 	deployChannel <- deployTask{
-		AppName:  appName,
-		FileName: fileName,
+		AppName:         appName,
+		FileName:        fileName,
+		ChangeLog:       deployRecord.ChangeLog,
+		NotifyOnSuccess: true,
 	}
 }
 
@@ -542,7 +681,7 @@ func mergeChunksHandler(w http.ResponseWriter, r *http.Request) {
 func handleDeployTasks() {
 	for task := range deployChannel {
 		// 执行部署任务
-		deployNewJar(task.AppName, task.FileName)
+		deployNewJarWithNotification(task.AppName, task.FileName, task.ChangeLog, task.NotifyOnSuccess)
 	}
 }
 
@@ -564,7 +703,8 @@ func killProcessOnPort(port int) error {
 	// 根据操作系统选择不同的命令
 	if (runtime.GOOS == "linux") || (runtime.GOOS == "darwin") {
 		// Linux 上使用 lsof 命令
-		cmd = exec.Command("lsof", "-t", "-i", fmt.Sprintf(":%d", port))
+		//cmd = exec.Command("lsof", "-t", "-i", fmt.Sprintf(":%d", port))
+		cmd = exec.Command("lsof", "-t", "-i", fmt.Sprintf(":%d", port), "-s", "TCP:LISTEN")
 		output, err = cmd.CombinedOutput()
 		if err != nil {
 			// 如果没有找到进程，返回相应错误
@@ -661,6 +801,10 @@ func loadAppConfig(appName string) AppConfig {
 }
 
 func deployNewJar(appName string, fileName string) {
+	deployNewJarWithNotification(appName, fileName, "", false)
+}
+
+func deployNewJarWithNotification(appName, fileName, changeLog string, notifyOnSuccess bool) {
 	// 获取应用目录
 	appDir := filepath.Join(workingDir, "uploads", appName)
 
@@ -680,6 +824,7 @@ func deployNewJar(appName string, fileName string) {
 		err := killProcessOnPort(appconfig.Port)
 		if err != nil {
 			fmt.Println("Failed to stop existing service:", err)
+			return
 		} else {
 			fmt.Println("Existing service stopped.")
 		}
@@ -716,7 +861,7 @@ func deployNewJar(appName string, fileName string) {
 	// 注意：这里不能 defer logFile.Close()，因为日志输出会持续，不能提前关闭
 
 	// 准备命令
-	javaFile := config.JavaFile
+	javaFile := getConfig().JavaFile
 	if javaFile == "" {
 		javaFile = "java"
 	}
@@ -784,18 +929,219 @@ func deployNewJar(appName string, fileName string) {
 			logFile.Close()
 			return
 		}
-		fmt.Printf("JAR started successfully on port %d. Logs: %s\n", appconfig.Port, logFilePath)
-		updateCurrentVersion(appName, strings.TrimSuffix(fileName, filepath.Ext(fileName)), appconfig.Port)
+		fmt.Printf("JAR process started on port %d. Logs: %s\n", appconfig.Port, logFilePath)
 
-		// 可选：等待子进程结束（不会阻塞主线程）
-		err = cmd.Wait()
-		if err != nil {
-			fmt.Println("JAR exited with error:", err)
-		} else {
-			fmt.Println("JAR exited normally.")
+		exited := make(chan error, 1)
+		go func() {
+			exited <- cmd.Wait()
+			logFile.Close()
+		}()
+
+		startupTimeout := time.Duration(getConfig().DingTalk.StartupCheckSeconds) * time.Second
+		if startupTimeout <= 0 {
+			startupTimeout = 60 * time.Second
 		}
-		logFile.Close()
+		started, exitErr := waitForAppPort(appconfig.Port, startupTimeout, exited)
+		if !started {
+			if exitErr != nil {
+				log.Printf("应用 %s 启动失败，进程提前退出: %v", appName, exitErr)
+			} else {
+				log.Printf("应用 %s 启动超时，%s 内端口 %d 未监听", appName, startupTimeout, appconfig.Port)
+				go logProcessExit(appName, exited)
+			}
+			return
+		}
+
+		version := strings.TrimSuffix(fileName, filepath.Ext(fileName))
+		log.Printf("应用 %s 已成功启动，端口 %d 已监听", appName, appconfig.Port)
+		if err := updateCurrentVersion(appName, version, appconfig.Port); err != nil {
+			log.Printf("更新应用 %s 当前版本失败: %v", appName, err)
+		}
+		if notifyOnSuccess && getConfig().DingTalk.Enabled {
+			if err := sendDingTalkDeployNotification(appName, version, changeLog, appconfig.Port); err != nil {
+				log.Printf("应用 %s 部署成功，但钉钉通知发送失败: %v", appName, err)
+			}
+		}
+		go logProcessExit(appName, exited)
 	}()
+}
+
+func waitForAppPort(port int, timeout time.Duration, exited <-chan error) (bool, error) {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case err := <-exited:
+			if err == nil {
+				err = errors.New("进程在端口监听前已退出")
+			}
+			return false, err
+		case <-ticker.C:
+			conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 300*time.Millisecond)
+			if err == nil {
+				conn.Close()
+				return true, nil
+			}
+		case <-deadline.C:
+			return false, nil
+		}
+	}
+}
+
+func logProcessExit(appName string, exited <-chan error) {
+	err := <-exited
+	if err != nil {
+		log.Printf("应用 %s 进程异常退出: %v", appName, err)
+	} else {
+		log.Printf("应用 %s 进程正常退出", appName)
+	}
+}
+
+type dingTalkTemplateData struct {
+	AppName    string
+	Version    string
+	Port       int
+	DeployTime string
+	ChangeLog  string
+}
+
+func sendDingTalkDeployNotification(appName, version, changeLog string, port int) error {
+	return sendDingTalkNotification("deploy_success", dingTalkTemplateData{
+		AppName:    appName,
+		Version:    version,
+		Port:       port,
+		DeployTime: time.Now().Format("2006-01-02 15:04:05"),
+		ChangeLog:  changeLog,
+	})
+}
+
+func sendDingTalkNotification(templateName string, data dingTalkTemplateData) error {
+	dingTalkConfig := getConfig().DingTalk
+	notificationTemplate, exists := dingTalkConfig.Templates[templateName]
+	if !exists || notificationTemplate.Text == "" {
+		return fmt.Errorf("config.json 未配置 %s 通知模板", templateName)
+	}
+	title, err := renderNotificationTemplate(notificationTemplate.Title, data)
+	if err != nil {
+		return fmt.Errorf("渲染通知标题失败: %w", err)
+	}
+	text, err := renderNotificationTemplate(notificationTemplate.Text, data)
+	if err != nil {
+		return fmt.Errorf("渲染通知正文失败: %w", err)
+	}
+
+	if len(dingTalkConfig.TargetGroups) == 0 {
+		return errors.New("config.json 未配置钉钉通知目标群")
+	}
+	timeout := time.Duration(dingTalkConfig.TimeoutSeconds) * time.Second
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	client := &http.Client{Timeout: timeout}
+	var sendErrors []string
+	enabledGroupCount := 0
+	for _, groupID := range dingTalkConfig.TargetGroups {
+		group, exists := dingTalkConfig.Groups[groupID]
+		if !exists {
+			sendErrors = append(sendErrors, fmt.Sprintf("群 %s 未定义", groupID))
+			continue
+		}
+		if !group.Enabled {
+			continue
+		}
+		enabledGroupCount++
+		if err := sendDingTalkMarkdown(client, group, title, text); err != nil {
+			groupName := group.Name
+			if groupName == "" {
+				groupName = groupID
+			}
+			sendErrors = append(sendErrors, fmt.Sprintf("群 %s: %v", groupName, err))
+		}
+	}
+	if enabledGroupCount == 0 {
+		return errors.New("没有启用的钉钉通知目标群")
+	}
+	if len(sendErrors) > 0 {
+		return errors.New(strings.Join(sendErrors, "; "))
+	}
+	return nil
+}
+
+func renderNotificationTemplate(source string, data dingTalkTemplateData) (string, error) {
+	tmpl, err := template.New("dingtalk").Option("missingkey=error").Parse(source)
+	if err != nil {
+		return "", err
+	}
+	var output bytes.Buffer
+	if err := tmpl.Execute(&output, data); err != nil {
+		return "", err
+	}
+	return output.String(), nil
+}
+
+func sendDingTalkMarkdown(client *http.Client, group DingTalkGroup, title, text string) error {
+	if group.Webhook == "" {
+		return errors.New("Webhook 为空")
+	}
+	webhookURL, err := url.Parse(group.Webhook)
+	if err != nil {
+		return fmt.Errorf("Webhook 地址无效: %w", err)
+	}
+	if group.Secret != "" {
+		timestamp := strconv.FormatInt(time.Now().UnixMilli(), 10)
+		mac := hmac.New(sha256.New, []byte(group.Secret))
+		mac.Write([]byte(timestamp + "\n" + group.Secret))
+		sign := base64.StdEncoding.EncodeToString(mac.Sum(nil))
+		query := webhookURL.Query()
+		query.Set("timestamp", timestamp)
+		query.Set("sign", sign)
+		webhookURL.RawQuery = query.Encode()
+	}
+
+	payload := struct {
+		MsgType  string `json:"msgtype"`
+		Markdown struct {
+			Title string `json:"title"`
+			Text  string `json:"text"`
+		} `json:"markdown"`
+	}{MsgType: "markdown"}
+	payload.Markdown.Title = title
+	payload.Markdown.Text = text
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	request, err := http.NewRequest(http.MethodPost, webhookURL.String(), bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	request.Header.Set("Content-Type", "application/json")
+	response, err := client.Do(request)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	responseBody, err := io.ReadAll(io.LimitReader(response.Body, 64*1024))
+	if err != nil {
+		return err
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return fmt.Errorf("HTTP %d: %s", response.StatusCode, strings.TrimSpace(string(responseBody)))
+	}
+	var result struct {
+		ErrorCode    int    `json:"errcode"`
+		ErrorMessage string `json:"errmsg"`
+	}
+	if err := json.Unmarshal(responseBody, &result); err != nil {
+		return fmt.Errorf("解析钉钉响应失败: %w", err)
+	}
+	if result.ErrorCode != 0 {
+		return fmt.Errorf("钉钉返回错误 %d: %s", result.ErrorCode, result.ErrorMessage)
+	}
+	return nil
 }
 
 // 从文件加载应用配置
@@ -990,6 +1336,109 @@ type CurrentVersion struct {
 	Port      int    `json:"port"`
 }
 
+// ensureCurrentVersionsFile 在文件缺失时，根据应用配置和最新部署记录重建当前版本信息。
+// 已存在的 current_versions.json 不会被覆盖。
+func ensureCurrentVersionsFile() error {
+	path := filepath.Join(workingDir, "current_versions.json")
+	if _, err := os.Stat(path); err == nil {
+		return nil
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("检查文件失败: %w", err)
+	}
+
+	configPath := filepath.Join(workingDir, appConfigFile)
+	configData, err := os.ReadFile(configPath)
+	if err != nil {
+		return fmt.Errorf("读取 %s 失败: %w", appConfigFile, err)
+	}
+	appConfigs := make(map[string]AppConfig)
+	if err := json.Unmarshal(configData, &appConfigs); err != nil {
+		return fmt.Errorf("解析 %s 失败: %w", appConfigFile, err)
+	}
+
+	recordPath := filepath.Join(workingDir, deployRecordsFile)
+	recordData, err := os.ReadFile(recordPath)
+	if err != nil {
+		return fmt.Errorf("读取 %s 失败: %w", deployRecordsFile, err)
+	}
+	var records []DeployRecord
+	if err := json.Unmarshal(recordData, &records); err != nil {
+		return fmt.Errorf("解析 %s 失败: %w", deployRecordsFile, err)
+	}
+
+	latestRecords := make(map[string]DeployRecord)
+	for _, record := range records {
+		if _, configured := appConfigs[record.AppName]; !configured {
+			continue
+		}
+		deployTime, err := time.Parse("2006-01-02 15:04:05", record.DeployTime)
+		if err != nil {
+			log.Printf("跳过部署时间无效的记录: app=%s, version=%s, deploy_time=%q",
+				record.AppName, record.Version, record.DeployTime)
+			continue
+		}
+		latest, exists := latestRecords[record.AppName]
+		if !exists {
+			latestRecords[record.AppName] = record
+			continue
+		}
+		latestTime, _ := time.Parse("2006-01-02 15:04:05", latest.DeployTime)
+		if deployTime.After(latestTime) {
+			latestRecords[record.AppName] = record
+		}
+	}
+
+	versions := make(map[string]CurrentVersion)
+	for appName, appConfig := range appConfigs {
+		record, exists := latestRecords[appName]
+		if !exists {
+			log.Printf("自动恢复 current_versions.json 时跳过无部署记录的应用: %s", appName)
+			continue
+		}
+		versions[appName] = CurrentVersion{
+			AppName:   appName,
+			Version:   record.Version,
+			Timestamp: record.DeployTime,
+			Port:      appConfig.Port,
+		}
+	}
+	if len(versions) == 0 {
+		return fmt.Errorf("没有可恢复的应用记录")
+	}
+
+	updated, err := json.MarshalIndent(versions, "", "  ")
+	if err != nil {
+		return fmt.Errorf("序列化恢复数据失败: %w", err)
+	}
+	tmpFile, err := os.CreateTemp(workingDir, "current_versions.json.*.tmp")
+	if err != nil {
+		return fmt.Errorf("创建临时文件失败: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	defer os.Remove(tmpPath)
+	if _, err := tmpFile.Write(updated); err != nil {
+		tmpFile.Close()
+		return fmt.Errorf("写入临时文件失败: %w", err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		tmpFile.Close()
+		return fmt.Errorf("同步临时文件失败: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("关闭临时文件失败: %w", err)
+	}
+	if err := os.Chmod(tmpPath, 0644); err != nil {
+		return fmt.Errorf("设置临时文件权限失败: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return fmt.Errorf("生成 current_versions.json 失败: %w", err)
+	}
+
+	log.Printf("current_versions.json 不存在，已从 %s 和 %s 自动恢复 %d 个应用",
+		appConfigFile, deployRecordsFile, len(versions))
+	return nil
+}
+
 // 添加port参数
 //
 //	func updateCurrentVersion(appName, version string, port int) error {
@@ -1057,8 +1506,62 @@ func updateCurrentVersion(appName, version string, port int) error {
 	return nil
 }
 
+//func currentVersionsHandler(w http.ResponseWriter, r *http.Request) {
+//	w.Header().Set("Content-Type", "application/json")
+//
+//	path := filepath.Join(workingDir, "current_versions.json")
+//	data, err := os.ReadFile(path)
+//	if err != nil {
+//		http.Error(w, "无法读取当前部署记录", http.StatusInternalServerError)
+//		return
+//	}
+//
+//	var versions map[string]map[string]interface{}
+//	if err := json.Unmarshal(data, &versions); err != nil {
+//		http.Error(w, "JSON 解析失败", http.StatusInternalServerError)
+//		return
+//	}
+//
+//	// 添加运行状态
+//	for _, info := range versions {
+//		if portFloat, ok := info["port"].(float64); ok {
+//			port := int(portFloat)
+//			info["running"] = isPortInUse(port)
+//		} else {
+//			info["running"] = false
+//		}
+//		// 推断 Jolokia 端口，例如 appPort + 10000
+//		jolokiaPort := info["port"].(float64) + 20000 //todo: 此处需优化成从 appConfig 中获取
+//		if mem, err := fetchJVMHeapFromPrometheus(int(jolokiaPort)); err == nil {
+//			info["heapUsedMB"] = mem.HeapUsedMB
+//			info["heapMaxMB"] = mem.HeapMaxMB
+//			info["heapUsagePercent"] = mem.HeapUsagePercent
+//
+//			info["nonHeapUsedMB"] = mem.NonHeapUsedMB
+//			info["nonHeapMaxMB"] = mem.NonHeapMaxMB
+//			info["nonHeapUsagePercent"] = mem.NonHeapUsagePercent
+//
+//			info["metaspaceUsedMB"] = mem.MetaspaceUsedMB
+//			info["metaspaceMaxMB"] = mem.MetaspaceMaxMB
+//			info["metaspacePercent"] = mem.MetaspacePercent
+//		}
+//	}
+//
+//	// 返回带状态的 JSON
+//	response, _ := json.MarshalIndent(versions, "", "  ")
+//	w.Write(response)
+//}
+
 func currentVersionsHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+
+	defer func() {
+		if r := recover(); r != nil {
+			log.Println("panic in currentVersionsHandler:", r)
+			http.Error(w, "服务器内部错误", http.StatusInternalServerError)
+		}
+	}()
 
 	path := filepath.Join(workingDir, "current_versions.json")
 	data, err := os.ReadFile(path)
@@ -1069,36 +1572,54 @@ func currentVersionsHandler(w http.ResponseWriter, r *http.Request) {
 
 	var versions map[string]map[string]interface{}
 	if err := json.Unmarshal(data, &versions); err != nil {
+		log.Println("JSON 解析失败:", err)
 		http.Error(w, "JSON 解析失败", http.StatusInternalServerError)
 		return
 	}
 
-	// 添加运行状态
-	for _, info := range versions {
-		if portFloat, ok := info["port"].(float64); ok {
-			port := int(portFloat)
-			info["running"] = isPortInUse(port)
-		} else {
+	for app, info := range versions {
+		portFloat, ok := info["port"].(float64)
+		if !ok {
 			info["running"] = false
+			log.Println("应用缺少 port:", app)
+			continue
 		}
-		// 推断 Jolokia 端口，例如 appPort + 10000
-		jolokiaPort := info["port"].(float64) + 20000 //todo: 此处需优化成从 appConfig 中获取
-		if mem, err := fetchJVMHeapFromPrometheus(int(jolokiaPort)); err == nil {
-			info["heapUsedMB"] = mem.HeapUsedMB
-			info["heapMaxMB"] = mem.HeapMaxMB
-			info["heapUsagePercent"] = mem.HeapUsagePercent
 
-			info["nonHeapUsedMB"] = mem.NonHeapUsedMB
-			info["nonHeapMaxMB"] = mem.NonHeapMaxMB
-			info["nonHeapUsagePercent"] = mem.NonHeapUsagePercent
+		port := int(portFloat)
+		info["running"] = isPortInUse(port)
 
-			info["metaspaceUsedMB"] = mem.MetaspaceUsedMB
-			info["metaspaceMaxMB"] = mem.MetaspaceMaxMB
-			info["metaspacePercent"] = mem.MetaspacePercent
+		// 计算 Jolokia 端口
+		jolokiaPort := port + 20000
+
+		metricsURL := fmt.Sprintf("http://127.0.0.1:%d/management/prometheus", jolokiaPort)
+		requestStarted := time.Now()
+		mem, err := fetchJVMHeapFromPrometheus(jolokiaPort)
+		if err != nil {
+			elapsed := time.Since(requestStarted)
+			var netErr net.Error
+			if errors.As(err, &netErr) && netErr.Timeout() {
+				log.Printf("应用 %s 获取 JVM 信息超时: port=%d, url=%s, elapsed=%s, err=%v\n",
+					app, jolokiaPort, metricsURL, elapsed.Round(time.Millisecond), err)
+			} else {
+				log.Printf("应用 %s 获取 JVM 信息失败: port=%d, url=%s, elapsed=%s, err=%v\n",
+					app, jolokiaPort, metricsURL, elapsed.Round(time.Millisecond), err)
+			}
+			continue
 		}
+
+		info["heapUsedMB"] = mem.HeapUsedMB
+		info["heapMaxMB"] = mem.HeapMaxMB
+		info["heapUsagePercent"] = mem.HeapUsagePercent
+
+		info["nonHeapUsedMB"] = mem.NonHeapUsedMB
+		info["nonHeapMaxMB"] = mem.NonHeapMaxMB
+		info["nonHeapUsagePercent"] = mem.NonHeapUsagePercent
+
+		info["metaspaceUsedMB"] = mem.MetaspaceUsedMB
+		info["metaspaceMaxMB"] = mem.MetaspaceMaxMB
+		info["metaspacePercent"] = mem.MetaspacePercent
 	}
 
-	// 返回带状态的 JSON
 	response, _ := json.MarshalIndent(versions, "", "  ")
 	w.Write(response)
 }
@@ -1200,6 +1721,42 @@ func logHandler(w http.ResponseWriter, r *http.Request) {
 	content, err := tailFile(latestLogFile, numLines)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("Error reading log: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Write([]byte(content))
+}
+
+// runtimeLogHandler 返回应用工作目录下 logs/biz/logic.log 的末尾内容。
+func runtimeLogHandler(w http.ResponseWriter, r *http.Request) {
+	appName := r.URL.Query().Get("app")
+	if appName == "" {
+		http.Error(w, "Missing app parameter", http.StatusBadRequest)
+		return
+	}
+
+	// 应用名必须来自配置文件，避免通过参数访问 uploads 目录外的文件。
+	if _, exists := loadAppConfigs()[appName]; !exists {
+		http.Error(w, "App not found", http.StatusNotFound)
+		return
+	}
+
+	numLines := 1000
+	if linesParam := r.URL.Query().Get("lines"); linesParam != "" {
+		if parsed, err := strconv.Atoi(linesParam); err == nil && parsed > 0 {
+			numLines = parsed
+		}
+	}
+
+	logFilePath := filepath.Join(workingDir, "uploads", appName, "logs", "biz", "logic.log")
+	content, err := tailFile(logFilePath, numLines)
+	if err != nil {
+		if os.IsNotExist(err) {
+			http.Error(w, "Runtime log file not found", http.StatusNotFound)
+			return
+		}
+		http.Error(w, fmt.Sprintf("Error reading runtime log: %v", err), http.StatusInternalServerError)
 		return
 	}
 

@@ -46,6 +46,12 @@
                 option.textContent = appName;
                 select.appendChild(option);
               });
+
+              // 如果用户在应用列表加载完成前已经选择了文件，这里补做一次匹配。
+              const selectedFile = document.querySelector('input[name="jar_file"]').files[0];
+              if (selectedFile) {
+                selectAppFromFilename(selectedFile.name);
+              }
             })
             .catch(error => {
               console.error('Error fetching app names:', error);
@@ -59,6 +65,10 @@
   <textarea name="change_log" required></textarea><br><br>
 
   <button type="submit" id="upload-btn">Upload and Deploy</button>
+  <label for="notify-dingtalk" style="margin-left: 12px;">
+    <input type="checkbox" id="notify-dingtalk">
+    启用钉钉部署通知
+  </label>
 </form>
 
 <!-- 进度条和标签 -->
@@ -83,6 +93,39 @@
   const progressContainer = document.getElementById('progressContainer');
   const progressLabel = document.getElementById('progressLabel');
   const status = document.getElementById('status');
+  const notifyDingTalkCheckbox = document.getElementById('notify-dingtalk');
+
+  fetch('/notification-settings')
+          .then(response => {
+            if (!response.ok) throw new Error('读取通知设置失败');
+            return response.json();
+          })
+          .then(settings => {
+            notifyDingTalkCheckbox.checked = settings.enabled;
+          })
+          .catch(error => {
+            console.error(error);
+            notifyDingTalkCheckbox.disabled = true;
+          });
+
+  notifyDingTalkCheckbox.addEventListener('change', async function () {
+    const expectedValue = this.checked;
+    this.disabled = true;
+    try {
+      const response = await fetch('/notification-settings', {
+        method: 'PUT',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({enabled: expectedValue})
+      });
+      if (!response.ok) throw new Error('保存通知设置失败');
+    } catch (error) {
+      console.error(error);
+      this.checked = !expectedValue;
+      alert('钉钉通知开关保存失败');
+    } finally {
+      this.disabled = false;
+    }
+  });
 
   function formatTimestamp() {
     const now = new Date();
@@ -317,6 +360,7 @@
             <th>非堆内存</th>
             <th>Metaspace</th>
             <th>JVM状态</th>
+            <th>系统日志</th>
             <th>运行日志</th>
             <th>部署记录</th>
           </tr>
@@ -356,6 +400,9 @@
               <a href="javascript:void(0);" onclick="viewLog('${info.version}')" style="color:blue; text-decoration:none;">查看</a>
             </td>
             <td style="text-align: center;">
+              <a href="javascript:void(0);" onclick="viewRuntimeLog('${info.app_name || app}')" style="color:blue; text-decoration:none;">查看</a>
+            </td>
+            <td style="text-align: center;">
               <a href="javascript:void(0);" onclick="loadHistory('${info.app_name || app}')" style="color:blue; text-decoration:none;">查看</a>
             </td>
           </tr>
@@ -379,6 +426,10 @@
   function viewLog(version) {
     const url = `/logs?appfile=${encodeURIComponent(version)}&lines=1000`;
     window.open(url, '_blank');  // 在新窗口中打开指定 URL
+  }
+  function viewRuntimeLog(appName) {
+    const url = `/runtimeLogs?app=${encodeURIComponent(appName)}&lines=1000`;
+    window.open(url, '_blank');
   }
   function startAllApps() {
     fetch('/startAllApps', {
@@ -416,19 +467,38 @@
 
   // 在文件选择时，根据文件名自动选择应用
   const fileInput = document.querySelector('input[name="jar_file"]');
+
+  function selectAppFromFilename(fileName) {
+    const filename = fileName.replace(/\.jar$/i, '');
+    const appSelect = document.getElementById('app-select');
+
+    const options = Array.from(appSelect.options).filter(option => option.value);
+    const findOption = appName => options.find(option => option.value === appName);
+
+    // 依次兼容：app.jar、app_时间.jar、research-app-dev.jar、app-version.jar。
+    const underscoreAppName = filename.split('_')[0];
+    const hyphenParts = filename.split('-');
+    const middleAppName = hyphenParts.length >= 3 ? hyphenParts[1] : '';
+    const matchedOption = findOption(filename) ||
+            findOption(underscoreAppName) ||
+            findOption(middleAppName) ||
+            options
+                    .sort((a, b) => b.value.length - a.value.length)
+                    .find(option => filename.startsWith(option.value + '-') ||
+                            filename.startsWith(option.value + '_'));
+
+    if (matchedOption) {
+      appSelect.value = matchedOption.value;
+    } else {
+      console.warn('未能根据 JAR 文件名匹配应用:', fileName);
+    }
+  }
+
   fileInput.addEventListener('change', function () {
     const file = fileInput.files[0];
     if (!file) return;
 
-    const filename = file.name.replace(/\.jar$/, ''); // 去掉 .jar 后缀
-    const appNameFromFile = filename.split('-')[0];   // 取第一个 -
-    const appSelect = document.getElementById('app-select');
-    for (const option of appSelect.options) {
-      if (option.value === appNameFromFile) {
-        appSelect.value = appNameFromFile;
-        break;
-      }
-    }
+    selectAppFromFilename(file.name);
   });
 
   window.onload = loadCurrentVersions;
