@@ -939,7 +939,7 @@ func deployNewJarWithNotification(appName, fileName, changeLog string, notifyOnS
 
 		startupTimeout := time.Duration(getConfig().DingTalk.StartupCheckSeconds) * time.Second
 		if startupTimeout <= 0 {
-			startupTimeout = 60 * time.Second
+			startupTimeout = 90 * time.Second
 		}
 		started, exitErr := waitForAppPort(appconfig.Port, startupTimeout, exited)
 		if !started {
