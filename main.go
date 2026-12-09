@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -32,12 +33,40 @@ var appConfigFile = "app_config.json" // 应用配置文件，用于存储端口
 var workingDir string                 // 全局变量存储当前工作目录
 var uploadMutex sync.Mutex
 var configMutex sync.RWMutex
+var deploymentLocks sync.Map
 
 // Config 结构体用于映射配置文件
 type Config struct {
-	Port     string         `json:"port"`
-	JavaFile string         `json:"javafile,omitempty"`
-	DingTalk DingTalkConfig `json:"dingtalk"`
+	Port                string                    `json:"port"`
+	JavaFile            string                    `json:"javafile,omitempty"`
+	DingTalk            DingTalkConfig            `json:"dingtalk"`
+	DependencyInventory DependencyInventoryConfig `json:"dependency_inventory"`
+}
+
+type DependencyInventoryConfig struct {
+	Enabled            bool                    `json:"enabled"`
+	BlockDeployOnError bool                    `json:"block_deploy_on_error"`
+	MySQL              DependencyMySQLConfig   `json:"mysql"`
+	BackendFilter      BackendDependencyFilter `json:"backend_filter"`
+}
+
+type DependencyMySQLConfig struct {
+	Host                  string `json:"host"`
+	Port                  int    `json:"port"`
+	Database              string `json:"database"`
+	Username              string `json:"username"`
+	Password              string `json:"password"`
+	ConnectTimeoutSeconds int    `json:"connect_timeout_seconds"`
+	ReadTimeoutSeconds    int    `json:"read_timeout_seconds"`
+	WriteTimeoutSeconds   int    `json:"write_timeout_seconds"`
+	MaxOpenConnections    int    `json:"max_open_connections"`
+	MaxIdleConnections    int    `json:"max_idle_connections"`
+}
+
+type BackendDependencyFilter struct {
+	ExcludeGroupPrefixes []string `json:"exclude_group_prefixes"`
+	ExcludeArtifacts     []string `json:"exclude_artifacts"`
+	IncludeArtifacts     []string `json:"include_artifacts"`
 }
 
 type DingTalkConfig struct {
@@ -87,10 +116,12 @@ type AppConfig struct {
 var deployChannel = make(chan deployTask, 100)
 
 type deployTask struct {
-	AppName         string
-	FileName        string
-	ChangeLog       string
-	NotifyOnSuccess bool
+	AppName                   string
+	FileName                  string
+	ChangeLog                 string
+	NotifyOnSuccess           bool
+	DependencyInventoryActive bool
+	Dependencies              []AppDependency
 }
 
 type JVMHeap struct {
@@ -640,21 +671,61 @@ func mergeChunksHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Failed to create final file", http.StatusInternalServerError)
 		return
 	}
-	defer finalFile.Close()
-
 	for i := 0; i < total; i++ {
 		chunkPath := filepath.Join(chunkDir, fmt.Sprintf("%s.part%d", fileName, i))
 		chunkData, err := os.Open(chunkPath)
 		if err != nil {
+			finalFile.Close()
 			http.Error(w, fmt.Sprintf("Missing chunk %d", i), http.StatusInternalServerError)
 			return
 		}
-		io.Copy(finalFile, chunkData)
+		_, copyErr := io.Copy(finalFile, chunkData)
 		chunkData.Close()
+		if copyErr != nil {
+			finalFile.Close()
+			http.Error(w, fmt.Sprintf("Failed to merge chunk %d", i), http.StatusInternalServerError)
+			return
+		}
+	}
+	if err := finalFile.Sync(); err != nil {
+		finalFile.Close()
+		http.Error(w, "Failed to sync merged JAR", http.StatusInternalServerError)
+		return
+	}
+	if err := finalFile.Close(); err != nil {
+		http.Error(w, "Failed to close merged JAR", http.StatusInternalServerError)
+		return
 	}
 
 	// Optionally delete chunks
 	os.RemoveAll(chunkDir)
+
+	inventoryConfig := getConfig().DependencyInventory
+	inventoryActive := inventoryConfig.Enabled
+	var dependencies []AppDependency
+	if inventoryActive {
+		dependencies, err = NewDependencyScanner(inventoryConfig.BackendFilter).ScanJar(finalFilePath, appName)
+		if err != nil {
+			if inventoryConfig.BlockDeployOnError {
+				http.Error(w, "Dependency scan failed: "+err.Error(), http.StatusUnprocessableEntity)
+				return
+			}
+			log.Printf("应用 %s 依赖解析失败，按配置继续部署: %v", appName, err)
+			inventoryActive = false
+		} else {
+			log.Printf("应用 %s 依赖解析完成，共识别 %d 项", appName, len(dependencies))
+		}
+		if inventoryActive && inventoryConfig.BlockDeployOnError {
+			timeout := durationOrDefault(inventoryConfig.MySQL.ConnectTimeoutSeconds, 5) + 2*time.Second
+			ctx, cancel := context.WithTimeout(r.Context(), timeout)
+			err = checkDependencyDatabase(ctx, inventoryConfig.MySQL)
+			cancel()
+			if err != nil {
+				http.Error(w, "Dependency database unavailable: "+err.Error(), http.StatusServiceUnavailable)
+				return
+			}
+		}
+	}
 
 	//存储部署记录
 	deployRecord := DeployRecord{
@@ -670,10 +741,12 @@ func mergeChunksHandler(w http.ResponseWriter, r *http.Request) {
 
 	// 提交部署任务
 	deployChannel <- deployTask{
-		AppName:         appName,
-		FileName:        fileName,
-		ChangeLog:       deployRecord.ChangeLog,
-		NotifyOnSuccess: true,
+		AppName:                   appName,
+		FileName:                  fileName,
+		ChangeLog:                 deployRecord.ChangeLog,
+		NotifyOnSuccess:           true,
+		DependencyInventoryActive: inventoryActive,
+		Dependencies:              dependencies,
 	}
 }
 
@@ -681,7 +754,8 @@ func mergeChunksHandler(w http.ResponseWriter, r *http.Request) {
 func handleDeployTasks() {
 	for task := range deployChannel {
 		// 执行部署任务
-		deployNewJarWithNotification(task.AppName, task.FileName, task.ChangeLog, task.NotifyOnSuccess)
+		deployNewJarWithNotification(task.AppName, task.FileName, task.ChangeLog, task.NotifyOnSuccess,
+			task.DependencyInventoryActive, task.Dependencies)
 	}
 }
 
@@ -801,10 +875,20 @@ func loadAppConfig(appName string) AppConfig {
 }
 
 func deployNewJar(appName string, fileName string) {
-	deployNewJarWithNotification(appName, fileName, "", false)
+	deployNewJarWithNotification(appName, fileName, "", false, false, nil)
 }
 
-func deployNewJarWithNotification(appName, fileName, changeLog string, notifyOnSuccess bool) {
+func deployNewJarWithNotification(appName, fileName, changeLog string, notifyOnSuccess bool,
+	dependencyInventoryActive bool, dependencies []AppDependency) {
+	appLock := deploymentLock(appName)
+	appLock.Lock()
+	unlockInGoroutine := false
+	defer func() {
+		if !unlockInGoroutine {
+			appLock.Unlock()
+		}
+	}()
+
 	// 获取应用目录
 	appDir := filepath.Join(workingDir, "uploads", appName)
 
@@ -921,7 +1005,9 @@ func deployNewJarWithNotification(appName, fileName, changeLog string, notifyOnS
 	cmd.Env = append(cmd.Env, "CONFIG_PATH="+appDir)
 
 	// 异步启动服务
+	unlockInGoroutine = true
 	go func() {
+		defer appLock.Unlock()
 		fmt.Println("Starting JAR in background:", cmd.String())
 		err := cmd.Start()
 		if err != nil {
@@ -954,6 +1040,23 @@ func deployNewJarWithNotification(appName, fileName, changeLog string, notifyOnS
 
 		version := strings.TrimSuffix(fileName, filepath.Ext(fileName))
 		log.Printf("应用 %s 已成功启动，端口 %d 已监听", appName, appconfig.Port)
+		if dependencyInventoryActive {
+			inventoryConfig := getConfig().DependencyInventory
+			if inventoryConfig.Enabled {
+				timeout := durationOrDefault(inventoryConfig.MySQL.ConnectTimeoutSeconds, 5) +
+					durationOrDefault(inventoryConfig.MySQL.WriteTimeoutSeconds, 10) + 2*time.Second
+				ctx, cancel := context.WithTimeout(context.Background(), timeout)
+				err := replaceDependencySnapshot(ctx, inventoryConfig.MySQL, appName, dependencies)
+				cancel()
+				if err != nil {
+					log.Printf("应用 %s 已启动，但更新依赖快照失败，旧快照保持不变: %v", appName, err)
+				} else {
+					log.Printf("应用 %s 当前依赖快照已更新，共 %d 项", appName, len(dependencies))
+				}
+			} else {
+				log.Printf("应用 %s 启动完成时依赖清单功能已关闭，跳过快照更新", appName)
+			}
+		}
 		if err := updateCurrentVersion(appName, version, appconfig.Port); err != nil {
 			log.Printf("更新应用 %s 当前版本失败: %v", appName, err)
 		}
@@ -964,6 +1067,11 @@ func deployNewJarWithNotification(appName, fileName, changeLog string, notifyOnS
 		}
 		go logProcessExit(appName, exited)
 	}()
+}
+
+func deploymentLock(appName string) *sync.Mutex {
+	lock, _ := deploymentLocks.LoadOrStore(appName, &sync.Mutex{})
+	return lock.(*sync.Mutex)
 }
 
 func waitForAppPort(port int, timeout time.Duration, exited <-chan error) (bool, error) {

@@ -232,7 +232,7 @@
         if (xhr.status === 200) {
           alert('Upload successfully, please wait for deployment.');
         } else {
-          alert('Merge failed: ' + xhr.statusText);
+          alert('Merge failed: ' + (xhr.responseText || xhr.statusText));
         }
         resetUI();
       };

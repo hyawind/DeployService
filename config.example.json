@@ -1,0 +1,33 @@
+{
+  "port": ":9999",
+  "javafile": "java",
+  "dingtalk": {
+    "enabled": false,
+    "timeout_seconds": 5,
+    "startup_check_seconds": 90,
+    "target_groups": [],
+    "groups": {},
+    "templates": {}
+  },
+  "dependency_inventory": {
+    "enabled": false,
+    "block_deploy_on_error": true,
+    "mysql": {
+      "host": "127.0.0.1",
+      "port": 3306,
+      "database": "database_name",
+      "username": "database_user",
+      "password": "database_password",
+      "connect_timeout_seconds": 5,
+      "read_timeout_seconds": 10,
+      "write_timeout_seconds": 10,
+      "max_open_connections": 5,
+      "max_idle_connections": 2
+    },
+    "backend_filter": {
+      "exclude_group_prefixes": [],
+      "exclude_artifacts": [],
+      "include_artifacts": []
+    }
+  }
+}
