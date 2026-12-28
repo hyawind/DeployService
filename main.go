@@ -1798,6 +1798,10 @@ func logHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Missing appfile parameter", http.StatusBadRequest)
 		return
 	}
+	if filepath.Base(appFile) != appFile || appFile == "." || appFile == ".." || strings.ContainsAny(appFile, "\\*?[]") {
+		http.Error(w, "Invalid appfile parameter", http.StatusBadRequest)
+		return
+	}
 
 	// 默认读取最近 100 行
 	linesParam := r.URL.Query().Get("lines")
@@ -1825,6 +1829,9 @@ func logHandler(w http.ResponseWriter, r *http.Request) {
 		return compareLogNames(matches[i], matches[j])
 	})
 	latestLogFile := matches[len(matches)-1]
+	if serveLogQuery(w, r, latestLogFile, logDir) {
+		return
+	}
 
 	content, err := tailFile(latestLogFile, numLines)
 	if err != nil {
@@ -1858,6 +1865,9 @@ func runtimeLogHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	logFilePath := filepath.Join(workingDir, "uploads", appName, "logs", "biz", "logic.log")
+	if serveLogQuery(w, r, logFilePath, filepath.Join(workingDir, "uploads", appName)) {
+		return
+	}
 	content, err := tailFile(logFilePath, numLines)
 	if err != nil {
 		if os.IsNotExist(err) {
