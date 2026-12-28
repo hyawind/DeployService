@@ -20,14 +20,22 @@
       flex-direction: column;
       gap: 8px;
     }
-    #logViewer h2, #logViewer p, #logViewer pre {
+    #logViewer form, #logViewer pre {
       margin: 0;
     }
-    #logViewer form, #logViewer .log-actions {
+    #logViewer form {
       display: flex;
-      flex-wrap: wrap;
+      flex: none;
       align-items: center;
       gap: 8px;
+      overflow-x: auto;
+      white-space: nowrap;
+    }
+    #logViewer form > * {
+      flex: none;
+    }
+    #logViewer .log-total:empty {
+      display: none;
     }
     #logViewer input[type="number"] {
       width: 8ch;
@@ -477,7 +485,7 @@
     const tailField = fields.tailLines.closest('label');
     const output = dialog.querySelector('pre');
     const total = dialog.querySelector('.log-total');
-    dialog.querySelector('h2').textContent = title;
+    dialog.setAttribute('aria-label', title);
     dialog.querySelector('.log-download').href = url + '&mode=download';
     form.reset();
     const counts = new Map();
@@ -691,7 +699,6 @@
 </script>
 
 <dialog id="logViewer">
-  <h2>日志</h2>
   <form>
     <label>查看方式 <select name="mode"><option value="tail">最近 N 行</option><option value="range">按行查看</option><option value="date">按日期查看</option></select></label>
     <label>行数 <select name="tailLines"><option>1000</option><option>2000</option><option>3000</option><option>5000</option><option>10000</option><option>20000</option><option>30000</option><option>50000</option></select></label>
@@ -702,13 +709,11 @@
     <button type="button" name="reload">刷新</button>
     <button type="button" name="previous" hidden>上一页</button>
     <button type="button" name="next" hidden>下一页</button>
-  </form>
-  <p class="log-date-hint" hidden>按日期查看时，行号按当天匹配内容计数。仅查看当前日志文件。</p>
-  <div class="log-actions">
     <span class="log-total" role="status"></span>
     <a class="log-download" href="#">下载日志</a>
     <button type="button" onclick="this.closest('dialog').close()">关闭</button>
-  </div>
+    <span class="log-date-hint" hidden>按日期查看时，行号按当天匹配内容计数。仅查看当前日志文件。</span>
+  </form>
   <pre></pre>
 </dialog>
 </body>
