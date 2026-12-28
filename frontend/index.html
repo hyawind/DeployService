@@ -473,6 +473,7 @@
     const form = dialog.querySelector('form');
     const fields = form.elements;
     const dateField = fields.date.closest('label');
+    const dateHint = dialog.querySelector('.log-date-hint');
     const tailField = fields.tailLines.closest('label');
     const output = dialog.querySelector('pre');
     const total = dialog.querySelector('.log-total');
@@ -496,6 +497,7 @@
       fields.previous.hidden = fields.next.hidden = mode === 'tail';
       fields.date.disabled = mode !== 'date';
       dateField.hidden = fields.date.disabled;
+      dateHint.hidden = fields.date.disabled;
       fields.tailLines.disabled = mode !== 'tail';
       tailField.hidden = fields.tailLines.disabled;
       for (const field of [fields.start, fields.end]) {
@@ -701,7 +703,7 @@
     <button type="button" name="previous" hidden>上一页</button>
     <button type="button" name="next" hidden>下一页</button>
   </form>
-  <p>按日期查看时，行号按当天匹配内容计数。仅查看当前日志文件。</p>
+  <p class="log-date-hint" hidden>按日期查看时，行号按当天匹配内容计数。仅查看当前日志文件。</p>
   <div class="log-actions">
     <span class="log-total" role="status"></span>
     <a class="log-download" href="#">下载日志</a>
