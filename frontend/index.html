@@ -37,6 +37,9 @@
     #logViewer .log-total:empty {
       display: none;
     }
+    #logViewer .log-date-hint {
+      cursor: help;
+    }
     #logViewer input[type="number"] {
       width: 8ch;
     }
@@ -703,6 +706,9 @@
     <label>查看方式 <select name="mode"><option value="tail">最近 N 行</option><option value="range">按行查看</option><option value="date">按日期查看</option></select></label>
     <label>行数 <select name="tailLines"><option>1000</option><option>2000</option><option>3000</option><option>5000</option><option>10000</option><option>20000</option><option>30000</option><option>50000</option></select></label>
     <label hidden>日期 <input type="date" name="date" required disabled></label>
+    <span class="log-date-hint" hidden tabindex="0" role="img"
+          aria-label="按日期查看时，行号按当天匹配内容计数。仅查看当前日志文件。"
+          title="按日期查看时，行号按当天匹配内容计数。仅查看当前日志文件。">ⓘ</span>
     <label>从 <input type="number" name="start" min="1" value="1" required> 行</label>
     <label>到 <input type="number" name="end" min="1" value="1000" required> 行</label>
     <button type="submit">查看</button>
@@ -712,7 +718,6 @@
     <span class="log-total" role="status"></span>
     <a class="log-download" href="#">下载日志</a>
     <button type="button" onclick="this.closest('dialog').close()">关闭</button>
-    <span class="log-date-hint" hidden>按日期查看时，行号按当天匹配内容计数。仅查看当前日志文件。</span>
   </form>
   <pre></pre>
 </dialog>
