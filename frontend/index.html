@@ -458,12 +458,17 @@
   // 查看日志逻辑
 
   function viewLog(version) {
-    openLogViewer(`/logs?appfile=${encodeURIComponent(version)}`, '系统日志');
+    openLogTab('/logs?' + new URLSearchParams({appfile: version}));
   }
   function viewRuntimeLog(appName) {
-    openLogViewer(`/runtimeLogs?app=${encodeURIComponent(appName)}`, '运行日志');
+    openLogTab('/runtimeLogs?' + new URLSearchParams({app: appName}));
   }
-  function openLogViewer(url, title, standalone = false) {
+  function openLogTab(url) {
+    const viewerURL = new URL(window.location.href);
+    viewerURL.search = new URLSearchParams({log: url}).toString();
+    window.open(viewerURL.href, '_blank', 'noopener');
+  }
+  function openLogViewer(url, title) {
     const dialog = document.getElementById('logViewer');
     const form = dialog.querySelector('form');
     const fields = form.elements;
@@ -472,11 +477,6 @@
     const total = dialog.querySelector('.log-total');
     dialog.querySelector('h2').textContent = title;
     dialog.querySelector('.log-download').href = url + '&mode=download';
-    const viewerURL = new URL(window.location.href);
-    viewerURL.search = new URLSearchParams({log: url}).toString();
-    const openWindow = dialog.querySelector('.log-new-window');
-    openWindow.href = viewerURL.href;
-    openWindow.hidden = standalone;
     form.reset();
     const refresh = async (initial = false) => {
       const mode = fields.mode.value;
@@ -552,10 +552,8 @@
     form.onsubmit = event => { event.preventDefault(); refresh(); };
     dialog.onclose = () => {
       if (dialog.logRequest) dialog.logRequest.abort();
-      if (standalone) {
-        window.close();
-        loadCurrentVersions();
-      }
+      window.close();
+      loadCurrentVersions();
     };
     dialog.showModal();
     refresh(true);
@@ -637,11 +635,11 @@
       const path = log.slice(0, separator);
       const params = new URLSearchParams(log.slice(separator + 1));
       if (separator > 0 && path === '/logs' && params.get('appfile')) {
-        openLogViewer('/logs?' + new URLSearchParams({appfile: params.get('appfile')}), '系统日志', true);
+        openLogViewer('/logs?' + new URLSearchParams({appfile: params.get('appfile')}), '系统日志');
         return;
       }
       if (separator > 0 && path === '/runtimeLogs' && params.get('app')) {
-        openLogViewer('/runtimeLogs?' + new URLSearchParams({app: params.get('app')}), '运行日志', true);
+        openLogViewer('/runtimeLogs?' + new URLSearchParams({app: params.get('app')}), '运行日志');
         return;
       }
     }
@@ -666,7 +664,6 @@
   <div class="log-actions">
     <span class="log-total" role="status"></span>
     <a class="log-download" href="#">下载日志</a>
-    <a class="log-new-window" href="#" target="_blank" rel="noopener">在新窗口打开</a>
     <button type="button" onclick="this.closest('dialog').close()">关闭</button>
   </div>
   <pre></pre>
