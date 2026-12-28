@@ -467,6 +467,7 @@
     const dialog = document.getElementById('logViewer');
     const form = dialog.querySelector('form');
     const fields = form.elements;
+    const dateField = fields.date.closest('label');
     const output = dialog.querySelector('pre');
     dialog.querySelector('h2').textContent = title;
     dialog.querySelector('a').href = url + '&mode=download';
@@ -475,6 +476,7 @@
       const mode = fields.mode.value;
       fields.start.disabled = fields.end.disabled = mode === 'tail';
       fields.date.disabled = mode !== 'date';
+      dateField.hidden = fields.date.disabled;
       fields.previous.disabled = fields.next.disabled = mode === 'tail';
       if (dialog.logRequest) dialog.logRequest.abort();
       const request = new AbortController();
@@ -504,6 +506,7 @@
       fields.end.value = 1000;
       fields.start.disabled = fields.end.disabled = fields.mode.value === 'tail';
       fields.date.disabled = fields.mode.value !== 'date';
+      dateField.hidden = fields.date.disabled;
       fields.previous.disabled = fields.next.disabled = fields.mode.value === 'tail';
       if (fields.mode.value !== 'date' || fields.date.value) refresh();
     };
@@ -593,7 +596,7 @@
   <h2>日志</h2>
   <form>
     <label>查看方式 <select name="mode"><option value="tail">最近 1000 行</option><option value="range">按行查看</option><option value="date">按日期查看</option></select></label>
-    <label>日期 <input type="date" name="date" required disabled></label>
+    <label hidden>日期 <input type="date" name="date" required disabled></label>
     <label>从 <input type="number" name="start" min="1" value="1" required disabled> 行</label>
     <label>到 <input type="number" name="end" min="1" value="1000" required disabled> 行</label>
     <button type="submit">查看</button>
