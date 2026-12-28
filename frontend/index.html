@@ -5,6 +5,40 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Deploy System</title>
   <style>
+    #logViewer[open] {
+      position: fixed;
+      inset: 0;
+      box-sizing: border-box;
+      width: 100%;
+      height: 100%;
+      max-width: none;
+      max-height: none;
+      margin: 0;
+      padding: 12px;
+      border: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    #logViewer h2, #logViewer p, #logViewer pre {
+      margin: 0;
+    }
+    #logViewer form, #logViewer .log-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    #logViewer input[type="number"] {
+      width: 8ch;
+    }
+    #logViewer pre {
+      flex: 1;
+      min-height: 0;
+      overflow: auto;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
     /* 进度条样式 */
     #progressContainer {
       width: 100%;
@@ -555,7 +589,7 @@
 
 </script>
 
-<dialog id="logViewer" style="width:min(90vw, 1100px)">
+<dialog id="logViewer">
   <h2>日志</h2>
   <form>
     <label>查看方式 <select name="mode"><option value="tail">最近 1000 行</option><option value="range">按行查看</option><option value="date">按日期查看</option></select></label>
@@ -567,9 +601,11 @@
     <button type="button" name="next" disabled>下一页</button>
   </form>
   <p>按日期查看时，行号按当天匹配内容计数。仅查看当前日志文件。</p>
-  <a href="#">下载日志</a>
-  <button type="button" onclick="this.closest('dialog').close()">关闭</button>
-  <pre style="max-height:65vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+  <div class="log-actions">
+    <a href="#">下载日志</a>
+    <button type="button" onclick="this.closest('dialog').close()">关闭</button>
+  </div>
+  <pre></pre>
 </dialog>
 </body>
 </html>
