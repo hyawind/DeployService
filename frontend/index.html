@@ -479,6 +479,17 @@
     dialog.querySelector('.log-download').href = url + '&mode=download';
     form.reset();
     const counts = new Map();
+    const updatePageButtons = () => {
+      const byDate = fields.mode.value === 'date';
+      const date = byDate ? fields.date.value : '';
+      const count = counts.get(date);
+      const start = fields.start.valueAsNumber;
+      const end = fields.end.valueAsNumber;
+      const unavailable = (byDate && !date) || count === 0 ||
+        !Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start;
+      fields.previous.disabled = unavailable || start <= 1;
+      fields.next.disabled = unavailable || (count !== undefined && end >= count);
+    };
     const refresh = async (recount = false, initial = false) => {
       const mode = fields.mode.value;
       fields.date.disabled = mode !== 'date';
@@ -510,11 +521,13 @@
       if (initial) {
         if (count === undefined) {
           output.textContent = '无法定位最后 1000 行，可手动输入行号查询。';
+          updatePageButtons();
           return;
         }
         fields.start.value = Math.max(1, count - 999);
         fields.end.value = Math.max(1, count);
       }
+      updatePageButtons();
       const params = new URLSearchParams(new FormData(form)).toString();
       try {
         const response = await fetch(url + '&' + params, {signal: request.signal});
@@ -525,6 +538,8 @@
       }
     };
     const page = direction => {
+      updatePageButtons();
+      if (direction < 0 ? fields.previous.disabled : fields.next.disabled) return;
       if (!form.reportValidity()) return;
       const start = Number(fields.start.value), end = Number(fields.end.value);
       const size = end - start + 1;
@@ -539,6 +554,7 @@
       fields.end.value = 1000;
       fields.date.disabled = fields.mode.value !== 'date';
       dateField.hidden = fields.date.disabled;
+      updatePageButtons();
       if (fields.mode.value !== 'date' || fields.date.value) {
         refresh(fields.mode.value === 'date' || !counts.has(''), fields.mode.value === 'range');
       } else {
@@ -550,8 +566,10 @@
     fields.date.onchange = () => {
       fields.start.value = 1;
       fields.end.value = 1000;
+      updatePageButtons();
       if (fields.date.reportValidity()) refresh(true);
     };
+    fields.start.oninput = fields.end.oninput = updatePageButtons;
     fields.previous.onclick = () => page(-1);
     fields.next.onclick = () => page(1);
     fields.reload.onclick = () => { if (form.reportValidity()) refresh(true); };
