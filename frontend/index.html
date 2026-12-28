@@ -493,6 +493,7 @@
     };
     const updateModeFields = () => {
       const mode = fields.mode.value;
+      fields.previous.hidden = fields.next.hidden = mode === 'tail';
       fields.date.disabled = mode !== 'date';
       dateField.hidden = fields.date.disabled;
       fields.tailLines.disabled = mode !== 'tail';
@@ -697,8 +698,8 @@
     <label>到 <input type="number" name="end" min="1" value="1000" required> 行</label>
     <button type="submit">查看</button>
     <button type="button" name="reload">刷新</button>
-    <button type="button" name="previous">上一页</button>
-    <button type="button" name="next">下一页</button>
+    <button type="button" name="previous" hidden>上一页</button>
+    <button type="button" name="next" hidden>下一页</button>
   </form>
   <p>按日期查看时，行号按当天匹配内容计数。仅查看当前日志文件。</p>
   <div class="log-actions">
