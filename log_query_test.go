@@ -23,7 +23,9 @@ func TestLogQuery(t *testing.T) {
 		{"mode=date&date=2026-01-02&start=2&end=10", "  at example\n2026-01-02 01:00:00 next\n", 200},
 		{"mode=range&start=5&end=5", "2026-01-03 00:00:00 end", 200},
 		{"mode=download", content, 200},
-		{"mode=range&start=1&end=1001", "", 400},
+		{"mode=range&start=1&end=1001", content, 200},
+		{"mode=date&date=2026-01-02&start=1&end=1001", "2026-01-02 00:00:00 error\n  at example\n2026-01-02 01:00:00 next\n", 200},
+		{"mode=range&start=3&end=2", "", 400},
 		{"mode=date&date=2026-02-31&start=1&end=1", "", 400},
 	} {
 		t.Run(tc.query, func(t *testing.T) {

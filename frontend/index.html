@@ -495,7 +495,7 @@
       if (!form.reportValidity()) return;
       const start = Number(fields.start.value), end = Number(fields.end.value);
       const size = end - start + 1;
-      if (size < 1 || size > 1000) return;
+      if (size < 1) return;
       if (direction < 0 && start === 1) return;
       fields.start.value = direction > 0 ? end + 1 : Math.max(1, start - size);
       fields.end.value = direction > 0 ? end + size : start - 1;

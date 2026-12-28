@@ -13,8 +13,6 @@ import (
 	"time"
 )
 
-const logPageLimit = 1000
-
 var logDatePrefix = regexp.MustCompile(`^\s*\[?(\d{4}-\d{2}-\d{2})[T ]\d{2}:\d{2}:\d{2}`)
 
 func serveLogQuery(w http.ResponseWriter, r *http.Request, path, root string) bool {
@@ -23,7 +21,7 @@ func serveLogQuery(w http.ResponseWriter, r *http.Request, path, root string) bo
 	if mode == "" {
 		return false
 	}
-	start, end := 1, logPageLimit
+	var start, end int
 	if mode == "range" || mode == "date" {
 		var err error
 		start, err = strconv.Atoi(q.Get("start"))
@@ -32,8 +30,8 @@ func serveLogQuery(w http.ResponseWriter, r *http.Request, path, root string) bo
 			return true
 		}
 		end, err = strconv.Atoi(q.Get("end"))
-		if err != nil || end < start || end-start >= logPageLimit {
-			http.Error(w, "结束行不得小于起始行，每次最多读取 1000 行", http.StatusBadRequest)
+		if err != nil || end < start {
+			http.Error(w, "结束行必须为整数且不得小于起始行", http.StatusBadRequest)
 			return true
 		}
 		if mode == "date" {
