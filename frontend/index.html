@@ -478,7 +478,8 @@
     dialog.querySelector('h2').textContent = title;
     dialog.querySelector('.log-download').href = url + '&mode=download';
     form.reset();
-    const refresh = async (initial = false) => {
+    const counts = new Map();
+    const refresh = async (recount = false, initial = false) => {
       const mode = fields.mode.value;
       fields.date.disabled = mode !== 'date';
       dateField.hidden = fields.date.disabled;
@@ -486,29 +487,28 @@
       const request = new AbortController();
       dialog.logRequest = request;
       output.textContent = '读取中…';
-      total.textContent = '正在统计行数…';
-      const countParams = new URLSearchParams({mode: 'count'});
-      if (mode === 'date') countParams.set('date', fields.date.value);
-      const countRequest = fetch(url + '&' + countParams, {signal: request.signal})
-        .then(response => {
-          if (!response.ok) throw new Error(response.statusText);
-          return response.text();
-        })
-        .then(count => {
-          if (!request.signal.aborted) total.textContent = (mode === 'date' ? '当天匹配 ' : '当前文件共 ') + count + ' 行';
-          return Number(count);
-        })
-        .catch(() => {
-          if (!request.signal.aborted) total.textContent = '无法统计行数';
-          return null;
-        });
-      if (initial) {
+      const date = mode === 'date' ? fields.date.value : '';
+      if (recount) {
         form.inert = true;
-        const count = await countRequest;
+        total.textContent = '正在统计行数…';
+        const countParams = new URLSearchParams({mode: 'count'});
+        if (date) countParams.set('date', date);
+        try {
+          const response = await fetch(url + '&' + countParams, {signal: request.signal});
+          if (!response.ok) throw new Error(response.statusText);
+          const count = Number(await response.text());
+          if (!request.signal.aborted) counts.set(date, count);
+        } catch (error) {
+          if (!request.signal.aborted) counts.delete(date);
+        }
         if (dialog.logRequest !== request) return;
         form.inert = false;
         if (request.signal.aborted) return;
-        if (count === null) {
+      }
+      const count = counts.get(date);
+      total.textContent = count === undefined ? '无法统计行数' : (date ? '当天匹配 ' : '当前文件共 ') + count + ' 行';
+      if (initial) {
+        if (count === undefined) {
           output.textContent = '无法定位最后 1000 行，可手动输入行号查询。';
           return;
         }
@@ -540,15 +540,21 @@
       fields.date.disabled = fields.mode.value !== 'date';
       dateField.hidden = fields.date.disabled;
       if (fields.mode.value !== 'date' || fields.date.value) {
-        refresh(fields.mode.value === 'range');
+        refresh(fields.mode.value === 'date' || !counts.has(''), fields.mode.value === 'range');
       } else {
         if (dialog.logRequest) dialog.logRequest.abort();
         output.textContent = '';
         total.textContent = '请选择日期后点击查看';
       }
     };
+    fields.date.onchange = () => {
+      fields.start.value = 1;
+      fields.end.value = 1000;
+      if (fields.date.reportValidity()) refresh(true);
+    };
     fields.previous.onclick = () => page(-1);
     fields.next.onclick = () => page(1);
+    fields.reload.onclick = () => { if (form.reportValidity()) refresh(true); };
     form.onsubmit = event => { event.preventDefault(); refresh(); };
     dialog.onclose = () => {
       if (dialog.logRequest) dialog.logRequest.abort();
@@ -556,7 +562,7 @@
       loadCurrentVersions();
     };
     dialog.showModal();
-    refresh(true);
+    refresh(true, true);
   }
   function startAllApps() {
     fetch('/startAllApps', {
@@ -657,6 +663,7 @@
     <label>从 <input type="number" name="start" min="1" value="1" required> 行</label>
     <label>到 <input type="number" name="end" min="1" value="1000" required> 行</label>
     <button type="submit">查看</button>
+    <button type="button" name="reload">刷新</button>
     <button type="button" name="previous">上一页</button>
     <button type="button" name="next">下一页</button>
   </form>
