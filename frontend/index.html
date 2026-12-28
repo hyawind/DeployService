@@ -469,6 +469,7 @@
     const fields = form.elements;
     const dateField = fields.date.closest('label');
     const output = dialog.querySelector('pre');
+    const total = dialog.querySelector('.log-total');
     dialog.querySelector('h2').textContent = title;
     dialog.querySelector('a').href = url + '&mode=download';
     form.reset();
@@ -482,6 +483,20 @@
       const request = new AbortController();
       dialog.logRequest = request;
       output.textContent = '读取中…';
+      total.textContent = '正在统计行数…';
+      const countParams = new URLSearchParams({mode: 'count'});
+      if (mode === 'date') countParams.set('date', fields.date.value);
+      fetch(url + '&' + countParams, {signal: request.signal})
+        .then(response => {
+          if (!response.ok) throw new Error(response.statusText);
+          return response.text();
+        })
+        .then(count => {
+          if (!request.signal.aborted) total.textContent = (mode === 'date' ? '当天匹配 ' : '当前文件共 ') + count + ' 行';
+        })
+        .catch(() => {
+          if (!request.signal.aborted) total.textContent = '无法统计行数';
+        });
       const params = mode === 'tail' ? 'lines=1000' : new URLSearchParams(new FormData(form)).toString();
       try {
         const response = await fetch(url + '&' + params, {signal: request.signal});
@@ -508,7 +523,13 @@
       fields.date.disabled = fields.mode.value !== 'date';
       dateField.hidden = fields.date.disabled;
       fields.previous.disabled = fields.next.disabled = fields.mode.value === 'tail';
-      if (fields.mode.value !== 'date' || fields.date.value) refresh();
+      if (fields.mode.value !== 'date' || fields.date.value) {
+        refresh();
+      } else {
+        if (dialog.logRequest) dialog.logRequest.abort();
+        output.textContent = '';
+        total.textContent = '请选择日期后点击查看';
+      }
     };
     fields.previous.onclick = () => page(-1);
     fields.next.onclick = () => page(1);
@@ -605,6 +626,7 @@
   </form>
   <p>按日期查看时，行号按当天匹配内容计数。仅查看当前日志文件。</p>
   <div class="log-actions">
+    <span class="log-total" role="status"></span>
     <a href="#">下载日志</a>
     <button type="button" onclick="this.closest('dialog').close()">关闭</button>
   </div>

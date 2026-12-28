@@ -34,15 +34,19 @@ func serveLogQuery(w http.ResponseWriter, r *http.Request, path, root string) bo
 			http.Error(w, "结束行必须为整数且不得小于起始行", http.StatusBadRequest)
 			return true
 		}
-		if mode == "date" {
-			if _, err := time.Parse("2006-01-02", q.Get("date")); err != nil {
+	} else if mode != "download" && mode != "count" {
+		http.Error(w, "未知的日志查看方式", http.StatusBadRequest)
+		return true
+	}
+	date := ""
+	if mode == "date" || mode == "count" {
+		date = q.Get("date")
+		if mode == "date" || date != "" {
+			if _, err := time.Parse("2006-01-02", date); err != nil {
 				http.Error(w, "请选择有效日期", http.StatusBadRequest)
 				return true
 			}
 		}
-	} else if mode != "download" {
-		http.Error(w, "未知的日志查看方式", http.StatusBadRequest)
-		return true
 	}
 
 	resolvedRoot, rootErr := filepath.EvalSymlinks(root)
@@ -74,20 +78,26 @@ func serveLogQuery(w http.ResponseWriter, r *http.Request, path, root string) bo
 		return true
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	date := ""
-	if mode == "date" {
-		date = q.Get("date")
+	src := io.LimitReader(f, info.Size())
+	if mode == "count" {
+		count, err := writeLogPage(nil, src, 0, 0, date)
+		if err != nil {
+			http.Error(w, "统计日志行数失败", http.StatusInternalServerError)
+			return true
+		}
+		io.WriteString(w, strconv.Itoa(count))
+		return true
 	}
-	writeLogPage(w, io.LimitReader(f, info.Size()), start, end, date)
+	writeLogPage(w, src, start, end, date)
 	return true
 }
 
 // For a date query, line numbers count only matching lines, including continuations.
-func writeLogPage(dst io.Writer, src io.Reader, start, end int, date string) {
+func writeLogPage(dst io.Writer, src io.Reader, start, end int, date string) (int, error) {
 	reader := bufio.NewReader(src)
 	count := 0
 	matches := date == ""
-	for count < end {
+	for dst == nil || count < end {
 		line, err := reader.ReadString('\n')
 		if len(line) != 0 {
 			if date != "" {
@@ -97,15 +107,19 @@ func writeLogPage(dst io.Writer, src io.Reader, start, end int, date string) {
 			}
 			if matches {
 				count++
-				if count >= start {
+				if dst != nil && count >= start {
 					if _, writeErr := io.WriteString(dst, line); writeErr != nil {
-						return
+						return count, writeErr
 					}
 				}
 			}
 		}
+		if err == io.EOF {
+			return count, nil
+		}
 		if err != nil {
-			return
+			return count, err
 		}
 	}
+	return count, nil
 }
