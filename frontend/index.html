@@ -463,7 +463,7 @@
   function viewRuntimeLog(appName) {
     openLogViewer(`/runtimeLogs?app=${encodeURIComponent(appName)}`, '运行日志');
   }
-  function openLogViewer(url, title) {
+  function openLogViewer(url, title, standalone = false) {
     const dialog = document.getElementById('logViewer');
     const form = dialog.querySelector('form');
     const fields = form.elements;
@@ -471,14 +471,17 @@
     const output = dialog.querySelector('pre');
     const total = dialog.querySelector('.log-total');
     dialog.querySelector('h2').textContent = title;
-    dialog.querySelector('a').href = url + '&mode=download';
+    dialog.querySelector('.log-download').href = url + '&mode=download';
+    const viewerURL = new URL(window.location.href);
+    viewerURL.search = new URLSearchParams({log: url}).toString();
+    const openWindow = dialog.querySelector('.log-new-window');
+    openWindow.href = viewerURL.href;
+    openWindow.hidden = standalone;
     form.reset();
-    const refresh = async () => {
+    const refresh = async (initial = false) => {
       const mode = fields.mode.value;
-      fields.start.disabled = fields.end.disabled = mode === 'tail';
       fields.date.disabled = mode !== 'date';
       dateField.hidden = fields.date.disabled;
-      fields.previous.disabled = fields.next.disabled = mode === 'tail';
       if (dialog.logRequest) dialog.logRequest.abort();
       const request = new AbortController();
       dialog.logRequest = request;
@@ -486,18 +489,33 @@
       total.textContent = '正在统计行数…';
       const countParams = new URLSearchParams({mode: 'count'});
       if (mode === 'date') countParams.set('date', fields.date.value);
-      fetch(url + '&' + countParams, {signal: request.signal})
+      const countRequest = fetch(url + '&' + countParams, {signal: request.signal})
         .then(response => {
           if (!response.ok) throw new Error(response.statusText);
           return response.text();
         })
         .then(count => {
           if (!request.signal.aborted) total.textContent = (mode === 'date' ? '当天匹配 ' : '当前文件共 ') + count + ' 行';
+          return Number(count);
         })
         .catch(() => {
           if (!request.signal.aborted) total.textContent = '无法统计行数';
+          return null;
         });
-      const params = mode === 'tail' ? 'lines=1000' : new URLSearchParams(new FormData(form)).toString();
+      if (initial) {
+        form.inert = true;
+        const count = await countRequest;
+        if (dialog.logRequest !== request) return;
+        form.inert = false;
+        if (request.signal.aborted) return;
+        if (count === null) {
+          output.textContent = '无法定位最后 1000 行，可手动输入行号查询。';
+          return;
+        }
+        fields.start.value = Math.max(1, count - 999);
+        fields.end.value = Math.max(1, count);
+      }
+      const params = new URLSearchParams(new FormData(form)).toString();
       try {
         const response = await fetch(url + '&' + params, {signal: request.signal});
         const body = await response.text();
@@ -519,12 +537,10 @@
     fields.mode.onchange = () => {
       fields.start.value = 1;
       fields.end.value = 1000;
-      fields.start.disabled = fields.end.disabled = fields.mode.value === 'tail';
       fields.date.disabled = fields.mode.value !== 'date';
       dateField.hidden = fields.date.disabled;
-      fields.previous.disabled = fields.next.disabled = fields.mode.value === 'tail';
       if (fields.mode.value !== 'date' || fields.date.value) {
-        refresh();
+        refresh(fields.mode.value === 'range');
       } else {
         if (dialog.logRequest) dialog.logRequest.abort();
         output.textContent = '';
@@ -534,9 +550,15 @@
     fields.previous.onclick = () => page(-1);
     fields.next.onclick = () => page(1);
     form.onsubmit = event => { event.preventDefault(); refresh(); };
-    dialog.onclose = () => { if (dialog.logRequest) dialog.logRequest.abort(); };
+    dialog.onclose = () => {
+      if (dialog.logRequest) dialog.logRequest.abort();
+      if (standalone) {
+        window.close();
+        loadCurrentVersions();
+      }
+    };
     dialog.showModal();
-    refresh();
+    refresh(true);
   }
   function startAllApps() {
     fetch('/startAllApps', {
@@ -608,7 +630,23 @@
     selectAppFromFilename(file.name);
   });
 
-  window.onload = loadCurrentVersions;
+  window.onload = () => {
+    const log = new URLSearchParams(window.location.search).get('log');
+    if (log) {
+      const separator = log.indexOf('?');
+      const path = log.slice(0, separator);
+      const params = new URLSearchParams(log.slice(separator + 1));
+      if (separator > 0 && path === '/logs' && params.get('appfile')) {
+        openLogViewer('/logs?' + new URLSearchParams({appfile: params.get('appfile')}), '系统日志', true);
+        return;
+      }
+      if (separator > 0 && path === '/runtimeLogs' && params.get('app')) {
+        openLogViewer('/runtimeLogs?' + new URLSearchParams({app: params.get('app')}), '运行日志', true);
+        return;
+      }
+    }
+    loadCurrentVersions();
+  };
 
 
 </script>
@@ -616,18 +654,19 @@
 <dialog id="logViewer">
   <h2>日志</h2>
   <form>
-    <label>查看方式 <select name="mode"><option value="tail">最近 1000 行</option><option value="range">按行查看</option><option value="date">按日期查看</option></select></label>
+    <label>查看方式 <select name="mode"><option value="range">按行查看</option><option value="date">按日期查看</option></select></label>
     <label hidden>日期 <input type="date" name="date" required disabled></label>
-    <label>从 <input type="number" name="start" min="1" value="1" required disabled> 行</label>
-    <label>到 <input type="number" name="end" min="1" value="1000" required disabled> 行</label>
+    <label>从 <input type="number" name="start" min="1" value="1" required> 行</label>
+    <label>到 <input type="number" name="end" min="1" value="1000" required> 行</label>
     <button type="submit">查看</button>
-    <button type="button" name="previous" disabled>上一页</button>
-    <button type="button" name="next" disabled>下一页</button>
+    <button type="button" name="previous">上一页</button>
+    <button type="button" name="next">下一页</button>
   </form>
   <p>按日期查看时，行号按当天匹配内容计数。仅查看当前日志文件。</p>
   <div class="log-actions">
     <span class="log-total" role="status"></span>
-    <a href="#">下载日志</a>
+    <a class="log-download" href="#">下载日志</a>
+    <a class="log-new-window" href="#" target="_blank" rel="noopener">在新窗口打开</a>
     <button type="button" onclick="this.closest('dialog').close()">关闭</button>
   </div>
   <pre></pre>
