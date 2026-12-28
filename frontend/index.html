@@ -473,6 +473,7 @@
     const form = dialog.querySelector('form');
     const fields = form.elements;
     const dateField = fields.date.closest('label');
+    const tailField = fields.tailLines.closest('label');
     const output = dialog.querySelector('pre');
     const total = dialog.querySelector('.log-total');
     dialog.querySelector('h2').textContent = title;
@@ -485,21 +486,33 @@
       const count = counts.get(date);
       const start = fields.start.valueAsNumber;
       const end = fields.end.valueAsNumber;
-      const unavailable = (byDate && !date) || count === 0 ||
+      const unavailable = fields.mode.value === 'tail' || (byDate && !date) || count === 0 ||
         !Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start;
       fields.previous.disabled = unavailable || start <= 1;
       fields.next.disabled = unavailable || (count !== undefined && end >= count);
     };
-    const refresh = async (recount = false, initial = false) => {
+    const updateModeFields = () => {
       const mode = fields.mode.value;
       fields.date.disabled = mode !== 'date';
       dateField.hidden = fields.date.disabled;
+      fields.tailLines.disabled = mode !== 'tail';
+      tailField.hidden = fields.tailLines.disabled;
+      for (const field of [fields.start, fields.end]) {
+        field.disabled = mode === 'tail';
+        field.closest('label').hidden = field.disabled;
+      }
+      updatePageButtons();
+    };
+    const refresh = async (recount = false, initial = false) => {
+      const mode = fields.mode.value;
+      const tail = mode === 'tail';
+      updateModeFields();
       if (dialog.logRequest) dialog.logRequest.abort();
       const request = new AbortController();
       dialog.logRequest = request;
       output.textContent = '读取中…';
       const date = mode === 'date' ? fields.date.value : '';
-      if (recount) {
+      if (recount && !tail) {
         form.inert = true;
         total.textContent = '正在统计行数…';
         const countParams = new URLSearchParams({mode: 'count'});
@@ -517,7 +530,7 @@
         if (request.signal.aborted) return;
       }
       const count = counts.get(date);
-      total.textContent = count === undefined ? '无法统计行数' : (date ? '当天匹配 ' : '当前文件共 ') + count + ' 行';
+      total.textContent = tail ? '' : count === undefined ? '无法统计行数' : (date ? '当天匹配 ' : '当前文件共 ') + count + ' 行';
       if (initial) {
         if (count === undefined) {
           output.textContent = '无法定位最后 1000 行，可手动输入行号查询。';
@@ -528,7 +541,7 @@
         fields.end.value = Math.max(1, count);
       }
       updatePageButtons();
-      const params = new URLSearchParams(new FormData(form)).toString();
+      const params = tail ? new URLSearchParams({lines: fields.tailLines.value}) : new URLSearchParams(new FormData(form));
       try {
         const response = await fetch(url + '&' + params, {signal: request.signal});
         const body = await response.text();
@@ -552,10 +565,10 @@
     fields.mode.onchange = () => {
       fields.start.value = 1;
       fields.end.value = 1000;
-      fields.date.disabled = fields.mode.value !== 'date';
-      dateField.hidden = fields.date.disabled;
-      updatePageButtons();
-      if (fields.mode.value !== 'date' || fields.date.value) {
+      updateModeFields();
+      if (fields.mode.value === 'tail') {
+        refresh();
+      } else if (fields.mode.value !== 'date' || fields.date.value) {
         refresh(fields.mode.value === 'date' || !counts.has(''), fields.mode.value === 'range');
       } else {
         if (dialog.logRequest) dialog.logRequest.abort();
@@ -563,6 +576,7 @@
         total.textContent = '请选择日期后点击查看';
       }
     };
+    fields.tailLines.onchange = () => refresh();
     fields.date.onchange = () => {
       fields.start.value = 1;
       fields.end.value = 1000;
@@ -580,7 +594,7 @@
       loadCurrentVersions();
     };
     dialog.showModal();
-    refresh(true, true);
+    refresh();
   }
   function startAllApps() {
     fetch('/startAllApps', {
@@ -676,7 +690,8 @@
 <dialog id="logViewer">
   <h2>日志</h2>
   <form>
-    <label>查看方式 <select name="mode"><option value="range">按行查看</option><option value="date">按日期查看</option></select></label>
+    <label>查看方式 <select name="mode"><option value="tail">最近 N 行</option><option value="range">按行查看</option><option value="date">按日期查看</option></select></label>
+    <label>行数 <select name="tailLines"><option>1000</option><option>2000</option><option>3000</option><option>5000</option><option>10000</option><option>20000</option><option>30000</option><option>50000</option></select></label>
     <label hidden>日期 <input type="date" name="date" required disabled></label>
     <label>从 <input type="number" name="start" min="1" value="1" required> 行</label>
     <label>到 <input type="number" name="end" min="1" value="1000" required> 行</label>

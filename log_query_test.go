@@ -8,6 +8,21 @@ import (
 	"testing"
 )
 
+func TestTailFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tail.log")
+	for _, suffix := range []string{"", "\n"} {
+		first := strings.Repeat("a", 40000)
+		if err := os.WriteFile(path, []byte(first+"\nsecond\nthird"+suffix), 0600); err != nil {
+			t.Fatal(err)
+		}
+		for lines, want := range map[int]string{1: "third" + suffix, 2: "second\nthird" + suffix, 50000: first + "\nsecond\nthird" + suffix} {
+			if got, err := tailFile(path, lines); err != nil || got != want {
+				t.Fatalf("tailFile(%d): got %d bytes, want %d bytes, err=%v", lines, len(got), len(want), err)
+			}
+		}
+	}
+}
+
 func TestLogQuery(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "example.log")

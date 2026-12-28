@@ -1889,43 +1889,33 @@ func tailFile(filePath string, lines int) (string, error) {
 	}
 	defer file.Close()
 
-	var result []string
-	buffer := make([]byte, 4096)
-	stat, _ := file.Stat()
-	filesize := stat.Size()
-	var cursor int64 = filesize
-
-	lineCount := 0
-	lineBuffer := ""
-	for cursor > 0 && lineCount < lines {
-		readSize := int64(len(buffer))
-		if cursor < readSize {
-			readSize = cursor
-		}
+	stat, err := file.Stat()
+	if err != nil {
+		return "", err
+	}
+	size := stat.Size()
+	buffer := make([]byte, 32*1024)
+	var start int64
+scan:
+	for cursor := size; cursor > 0; {
+		readSize := min(int64(len(buffer)), cursor)
 		cursor -= readSize
-
-		file.Seek(cursor, io.SeekStart)
-		n, err := file.Read(buffer[:readSize])
-		if err != nil && err != io.EOF {
+		if _, err := file.ReadAt(buffer[:readSize], cursor); err != nil {
 			return "", err
 		}
-
-		chunk := string(buffer[:n]) + lineBuffer
-		linesInChunk := strings.Split(chunk, "\n")
-		if len(linesInChunk) > 1 {
-			lineBuffer = linesInChunk[0]
-			linesInChunk = linesInChunk[1:]
+		for i := readSize - 1; i >= 0; i-- {
+			if buffer[i] != '\n' || cursor+i == size-1 {
+				continue
+			}
+			lines--
+			if lines == 0 {
+				start = cursor + i + 1
+				break scan
+			}
 		}
-		result = append(linesInChunk, result...)
-		lineCount = len(result)
 	}
-
-	// 只保留最后的 lines 行
-	if len(result) > lines {
-		result = result[len(result)-lines:]
-	}
-
-	return strings.Join(result, "\n"), nil
+	content, err := io.ReadAll(io.NewSectionReader(file, start, size-start))
+	return string(content), err
 }
 
 func loadCurrentVersions() []CurrentVersion {
